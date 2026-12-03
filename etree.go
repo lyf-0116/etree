@@ -257,11 +257,8 @@ type Attr struct {
 type charDataFlags uint8
 
 const (
-	// The CharData contains only whitespace.
-	whitespaceFlag charDataFlags = 1 << iota
-
 	// The CharData contains a CDATA section.
-	cdataFlag
+	cdataFlag charDataFlags = 1 << iota
 )
 
 // CharData may be used to represent simple text data or a CDATA section
@@ -629,36 +626,16 @@ func (e *Element) ReindexChildren() {
 	}
 }
 
-// Text returns all character data immediately following the element's opening
-// tag.
+// Text returns the contiguous character data immediately following the
+// element's opening tag. The run ends at the first child token that is not
+// character data, matching findTermCharDataIndex.
 func (e *Element) Text() string {
-	if len(e.Child) == 0 {
-		return ""
-	}
-
-	var text string
 	var b strings.Builder
-	for _, ch := range e.Child {
-		if cd, ok := ch.(*CharData); ok {
-			if text == "" {
-				text = cd.Data
-			} else {
-				if b.Len() == 0 {
-					b.WriteString(text)
-				}
-				b.WriteString(cd.Data)
-			}
-		} else if _, ok := ch.(*Comment); ok {
-			// ignore
-		} else {
-			break
-		}
+	end := e.findTermCharDataIndex(0)
+	for i := 0; i < end; i++ {
+		b.WriteString(e.Child[i].(*CharData).Data)
 	}
-
-	if b.Len() > 0 {
-		return b.String()
-	}
-	return text
+	return b.String()
 }
 
 // SetText replaces all character data immediately following an element's
@@ -737,7 +714,7 @@ func (e *Element) replaceText(i int, text string, flags charDataFlags) {
 		} else {
 			// replace the first and only character token at index i
 			cd := e.Child[i].(*CharData)
-			cd.Data, cd.flags = text, flags
+			cd.setData(text, flags)
 		}
 
 	default:
@@ -753,7 +730,7 @@ func (e *Element) replaceText(i int, text string, flags charDataFlags) {
 			// replace the first chardata token at index i and remove all
 			// subsequent chardata tokens
 			cd := e.Child[i].(*CharData)
-			cd.Data, cd.flags = text, flags
+			cd.setData(text, flags)
 			copy(e.Child[i+1:], e.Child[end:])
 			removed := end - (i + 1)
 			e.Child = e.Child[:len(e.Child)-removed]
@@ -1001,12 +978,6 @@ func (e *Element) readFrom(ri io.Reader, settings ReadSettings) (n int64, err er
 				peekBuf := pr.PeekFinalize()
 				if bytes.Equal(peekBuf, cdataPrefix) {
 					flags = cdataFlag
-				} else if isWhitespace(data) {
-					flags = whitespaceFlag
-				}
-			} else {
-				if isWhitespace(data) {
-					flags = whitespaceFlag
 				}
 			}
 			newCharData(data, flags, top)
@@ -1280,7 +1251,7 @@ func (e *Element) indent(depth int, indent indentFunc, s *IndentSettings) {
 			if !firstNonCharData || depth > 0 {
 				s := indent(depth)
 				if s != "" {
-					newCharData(s, whitespaceFlag, e)
+					newCharData(s, 0, e)
 				}
 			}
 			firstNonCharData = false
@@ -1299,7 +1270,7 @@ func (e *Element) indent(depth int, indent indentFunc, s *IndentSettings) {
 		if !firstNonCharData || depth > 0 {
 			s := indent(depth - 1)
 			if s != "" {
-				newCharData(s, whitespaceFlag, e)
+				newCharData(s, 0, e)
 			}
 		}
 	}
@@ -1307,32 +1278,84 @@ func (e *Element) indent(depth int, indent indentFunc, s *IndentSettings) {
 
 // stripIndent removes any previously inserted indentation.
 func (e *Element) stripIndent(s *IndentSettings) {
-	// Count the number of non-indent child tokens
-	n := len(e.Child)
-	for _, c := range e.Child {
-		if cd, ok := c.(*CharData); ok && cd.IsWhitespace() {
-			n--
-		}
-	}
-	if n == len(e.Child) {
+	children := e.Child
+	if len(children) == 0 {
 		return
 	}
-	if n == 0 && len(e.Child) == 1 && s.PreserveLeafWhitespace {
+
+	// A single whitespace-only leaf token is preserved when requested.
+	if s.PreserveLeafWhitespace && len(children) == 1 {
+		if cd, ok := children[0].(*CharData); ok && !cd.IsCData() && isWhitespace(cd.Data) {
+			return
+		}
+	}
+
+	hasStructuralChild := false
+	for _, c := range children {
+		if _, ok := c.(*CharData); !ok {
+			hasStructuralChild = true
+			break
+		}
+	}
+
+	// Reformatting replaces the complete existing layout. Unindent only
+	// removes line-oriented layout nodes so same-line spacing between inline
+	// elements remains part of the document content.
+	reformatting := s.UseTabs || s.Spaces >= 0
+	remove := make([]bool, len(children))
+	removed := 0
+	for i, c := range children {
+		cd, ok := c.(*CharData)
+		if !ok || cd.IsCData() || !isWhitespace(cd.Data) {
+			continue
+		}
+		if e.isIndentationWhitespace(i, cd, hasStructuralChild, reformatting) {
+			remove[i] = true
+			removed++
+		}
+	}
+	if removed == 0 {
 		return
 	}
 
 	// Strip out indent CharData
-	newChild := make([]Token, n)
-	j := 0
-	for _, c := range e.Child {
-		if cd, ok := c.(*CharData); ok && cd.IsWhitespace() {
+	newChild := make([]Token, 0, len(children)-removed)
+	for i, c := range children {
+		if remove[i] {
 			continue
 		}
-		newChild[j] = c
-		newChild[j].setIndex(j)
-		j++
+		c.setIndex(len(newChild))
+		newChild = append(newChild, c)
 	}
 	e.Child = newChild
+}
+
+// isIndentationWhitespace reports whether a whitespace-only CharData token is
+// part of the element's line-oriented indentation layout.
+func (e *Element) isIndentationWhitespace(index int, cd *CharData, hasStructuralChild, reformatting bool) bool {
+	if !hasStructuralChild {
+		// Character-data-only children are leaf text. Default indentation
+		// handling removes whitespace-only leaf data unless it is the unique
+		// child preserved by stripIndent's caller.
+		return true
+	}
+	if reformatting {
+		return true
+	}
+
+	if !strings.ContainsAny(cd.Data, "\r\n") {
+		return false
+	}
+
+	if index+1 < len(e.Child) && !isCharDataToken(e.Child[index+1]) {
+		return true
+	}
+	return index == len(e.Child)-1 && index > 0 && !isCharDataToken(e.Child[index-1])
+}
+
+func isCharDataToken(t Token) bool {
+	_, ok := t.(*CharData)
+	return ok
 }
 
 // stripTrailingWhitespace removes any trailing whitespace CharData tokens
@@ -1587,11 +1610,10 @@ func NewCharData(data string) *CharData {
 // element. If parent is nil, the CharData token remains unbound.
 func newCharData(data string, flags charDataFlags, parent *Element) *CharData {
 	c := &CharData{
-		Data:   data,
 		parent: nil,
 		index:  -1,
-		flags:  flags,
 	}
+	c.setData(data, flags)
 	if parent != nil {
 		parent.addChild(c)
 	}
@@ -1623,14 +1645,9 @@ func (e *Element) CreateCharData(data string) *CharData {
 // SetData modifies the content of the CharData token. In the case of a
 // CharData token containing simple text, the simple text is modified. In the
 // case of a CharData token containing a CDATA section, the CDATA section's
-// content is modified.
+// content is modified. The CDATA marker is retained.
 func (c *CharData) SetData(text string) {
-	c.Data = text
-	if isWhitespace(text) {
-		c.flags |= whitespaceFlag
-	} else {
-		c.flags &= ^whitespaceFlag
-	}
+	c.setData(text, c.flags)
 }
 
 // IsCData returns true if this CharData token contains a CDATA section. It
@@ -1641,7 +1658,15 @@ func (c *CharData) IsCData() bool {
 
 // IsWhitespace returns true if this CharData token contains only whitespace.
 func (c *CharData) IsWhitespace() bool {
-	return (c.flags & whitespaceFlag) != 0
+	return isWhitespace(c.Data)
+}
+
+// setData is the single write path for CharData content and format flags.
+// Whitespace is a content property and is therefore derived by IsWhitespace;
+// only the CDATA format bit is stored in flags.
+func (c *CharData) setData(data string, flags charDataFlags) {
+	c.Data = data
+	c.flags = flags & cdataFlag
 }
 
 // Parent returns the CharData token's parent element, or nil if the token has

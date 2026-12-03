@@ -539,7 +539,15 @@ func TestEmbeddedComment(t *testing.T) {
 	}
 
 	a := doc.SelectElement("a")
-	checkStrEq(t, a.Text(), "123456")
+	checkStrEq(t, a.Text(), "123")
+
+	a.SetText("new")
+	s, err = doc.WriteToString()
+	if err != nil {
+		t.Fatal("etree: failed to serialize document")
+	}
+	checkStrEq(t, s, `<a>new<!-- test -->456</a>`)
+	checkStrEq(t, a.Text(), "new")
 }
 
 func TestDocumentReadHTMLEntities(t *testing.T) {
@@ -1638,40 +1646,49 @@ func TestSetTail(t *testing.T) {
 	child := root.CreateElement("child")
 	root.CreateText("\n\t")
 	child.SetText("foo")
-	checkDocEq(t, doc, "<root><child>foo</child>\n\t</root>")
+	checkDocString(t, doc, "<root><child>foo</child>\n\t</root>")
 	checkStrEq(t, child.Tail(), "\n\t")
 	checkIntEq(t, len(root.Child), 2)
 	checkIntEq(t, len(child.Child), 1)
 
 	root.CreateCData("    ")
-	checkDocEq(t, doc, "<root><child>foo</child>\n\t<![CDATA[    ]]></root>")
+	checkDocString(t, doc, "<root><child>foo</child>\n\t<![CDATA[    ]]></root>")
 	checkStrEq(t, child.Tail(), "\n\t    ")
 	checkIntEq(t, len(root.Child), 3)
 	checkIntEq(t, len(child.Child), 1)
 
 	child.SetTail("")
-	checkDocEq(t, doc, "<root><child>foo</child></root>")
+	checkDocString(t, doc, "<root><child>foo</child></root>")
 	checkStrEq(t, child.Tail(), "")
 	checkIntEq(t, len(root.Child), 1)
 	checkIntEq(t, len(child.Child), 1)
 
 	child.SetTail("\t\t\t")
-	checkDocEq(t, doc, "<root><child>foo</child>\t\t\t</root>")
+	checkDocString(t, doc, "<root><child>foo</child>\t\t\t</root>")
 	checkStrEq(t, child.Tail(), "\t\t\t")
 	checkIntEq(t, len(root.Child), 2)
 	checkIntEq(t, len(child.Child), 1)
 
 	child.SetTail("\t\n\n\t")
-	checkDocEq(t, doc, "<root><child>foo</child>\t\n\n\t</root>")
+	checkDocString(t, doc, "<root><child>foo</child>\t\n\n\t</root>")
 	checkStrEq(t, child.Tail(), "\t\n\n\t")
 	checkIntEq(t, len(root.Child), 2)
 	checkIntEq(t, len(child.Child), 1)
 
 	child.SetTail("")
-	checkDocEq(t, doc, "<root><child>foo</child></root>")
+	checkDocString(t, doc, "<root><child>foo</child></root>")
 	checkStrEq(t, child.Tail(), "")
 	checkIntEq(t, len(root.Child), 1)
 	checkIntEq(t, len(child.Child), 1)
+}
+
+func checkDocString(t *testing.T, doc *Document, expected string) {
+	t.Helper()
+	s, err := doc.WriteToString()
+	if err != nil {
+		t.Fatal("etree: failed to serialize document")
+	}
+	checkStrEq(t, s, expected)
 }
 
 func TestAttrParent(t *testing.T) {
